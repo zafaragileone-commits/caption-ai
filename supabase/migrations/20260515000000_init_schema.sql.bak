@@ -1,0 +1,107 @@
+-- Create custom enum types for platform plans
+CREATE TYPE app_plan AS ENUM ('free', '2999rs', '4999rs');
+
+-- Profiles Table (Unified table for Admins and Employers/Practices)
+CREATE TABLE public.profiles (
+    id UUID REFERENCES auth.users(id) ON DELETE CASCADE PRIMARY KEY,
+    email TEXT UNIQUE NOT NULL,
+    role TEXT NOT NULL CHECK (role IN ('admin', 'employer')),
+    full_name TEXT NOT NULL,
+    contact_number TEXT,
+    created_at TIMESTAMPTZ DEFAULT NOW() NOT NULL
+);
+
+-- Practice Configuration (Specific to Dental/Medical practices)
+CREATE TABLE public.practices (
+    id UUID REFERENCES public.profiles(id) ON DELETE CASCADE PRIMARY KEY,
+    specialty TEXT,
+    location TEXT,
+    topics TEXT[], -- Array of default topics (Invisalign, whitening, etc.)
+    tone TEXT,
+    voice_samples TEXT,
+    current_plan app_plan DEFAULT 'free' NOT NULL,
+    postiz_api_key TEXT,
+    updated_at TIMESTAMPTZ DEFAULT NOW() NOT NULL
+);
+
+-- Knowledge Bank Table
+CREATE TABLE public.knowledge_bank (
+    id UUID DEFAULT gen_random_uuid() PRIMARY KEY,
+    practice_id UUID REFERENCES public.practices(id) ON DELETE CASCADE NOT NULL,
+    note TEXT NOT NULL,
+    created_at TIMESTAMPTZ DEFAULT NOW() NOT NULL
+);
+
+-- Captions Table (Saves Drafts and Scheduled Posts)
+CREATE TABLE public.captions (
+    id UUID DEFAULT gen_random_uuid() PRIMARY KEY,
+    practice_id UUID REFERENCES public.practices(id) ON DELETE CASCADE NOT NULL,
+    prompt_topic TEXT,
+    caption_text TEXT NOT NULL,
+    image_url TEXT,
+    status TEXT DEFAULT 'draft' CHECK (status IN ('draft', 'scheduled', 'posted')) NOT NULL,
+    scheduled_for TIMESTAMPTZ,
+    postiz_id TEXT,
+    created_at TIMESTAMPTZ DEFAULT NOW() NOT NULL
+);
+
+-- Enable Row Level Security (RLS) on all production tables
+ALTER TABLE public.profiles ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.practices ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.knowledge_bank ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.captions ENABLE ROW LEVEL SECURITY;
+
+-- Security Policies for Profiles
+CREATE POLICY "Allow public read for authentication resolution" ON public.profiles
+    FOR SELECT USING (true);
+
+CREATE POLICY "Admins can manage all profiles" ON public.profiles
+    FOR ALL USING (
+        EXISTS (SELECT 1 FROM public.profiles WHERE id = auth.uid() AND role = 'admin')
+    );
+
+CREATE POLICY "Users can update their own profile basic details" ON public.profiles
+    FOR UPDATE USING (auth.uid() = id);
+
+-- Security Policies for Practices
+CREATE POLICY "Admins can manage all practices" ON public.practices
+    FOR ALL USING (
+        EXISTS (SELECT 1 FROM public.profiles WHERE id = auth.uid() AND role = 'admin')
+    );
+
+CREATE POLICY "Employers can view and update their own practice" ON public.practices
+    FOR ALL USING (auth.uid() = id);
+
+-- Security Policies for Knowledge Bank Notes
+CREATE POLICY "Employers can manage their own knowledge bank notes" ON public.knowledge_bank
+    FOR ALL USING (auth.uid() = practice_id);
+
+-- Security Policies for Captions
+CREATE POLICY "Employers can manage their own generated captions" ON public.captions
+    FOR ALL USING (auth.uid() = practice_id);
+
+-- Automated Realtime Profiles Trigger on auth signup
+CREATE OR REPLACE FUNCTION public.handle_new_user()
+RETURNS TRIGGER AS $$
+BEGIN
+  INSERT INTO public.profiles (id, email, role, full_name, contact_number)
+  VALUES (
+    NEW.id,
+    NEW.email,
+    COALESCE(NEW.raw_user_meta_data->>'role', 'employer'),
+    COALESCE(NEW.raw_user_meta_data->>'full_name', 'New Practice'),
+    NEW.raw_user_meta_data->>'contact_number'
+  );
+
+  IF COALESCE(NEW.raw_user_meta_data->>'role', 'employer') = 'employer' THEN
+    INSERT INTO public.practices (id, current_plan)
+    VALUES (NEW.id, 'free');
+  END IF;
+
+  RETURN NEW;
+END;
+$$ LANGUAGE plpgsql SECURITY DEFINER;
+
+CREATE TRIGGER on_auth_user_created
+  AFTER INSERT ON auth.users
+  FOR EACH ROW EXECUTE FUNCTION public.handle_new_user();

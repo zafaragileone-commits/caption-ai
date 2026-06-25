@@ -1,0 +1,109 @@
+/*
+This SQL file establishes the database schema with built-in constraints,
+ security tracking columns, Row-Level Security (RLS) rules, and seeds 
+ the initial master administrative account.
+*/
+
+-- 1. Create Profile Table extending Supabase Auth Users
+CREATE TABLE public.profiles (
+    id UUID REFERENCES auth.users ON DELETE CASCADE PRIMARY KEY,
+    name TEXT NOT NULL,
+    contact_number TEXT,
+    email TEXT UNIQUE NOT NULL,
+    role TEXT NOT NULL CHECK (role IN ('admin', 'employer')),
+    plan TEXT NOT NULL DEFAULT 'free' CHECK (plan IN ('free', '2999rs_plan', '4999rs_plan')),
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT TIMEZONE('utc'::text, NOW()) NOT NULL,
+    updated_at TIMESTAMP WITH TIME ZONE DEFAULT TIMEZONE('utc'::text, NOW()) NOT NULL
+);
+
+-- 2. Create Application Workspace Entities
+CREATE TABLE public.practice_profiles (
+    id UUID DEFAULT gen_random_uuid() PRIMARY KEY,
+    employer_id UUID REFERENCES public.profiles(id) ON DELETE CASCADE NOT NULL UNIQUE,
+    practice_name TEXT NOT NULL,
+    specialty TEXT NOT NULL,
+    location TEXT NOT NULL,
+    topics TEXT[] DEFAULT '{}'::TEXT[] NOT NULL,
+    tone TEXT NOT NULL,
+    voice_samples TEXT,
+    postiz_api_key TEXT,
+    updated_at TIMESTAMP WITH TIME ZONE DEFAULT TIMEZONE('utc'::text, NOW()) NOT NULL
+);
+
+CREATE TABLE public.knowledge_bank (
+    id UUID DEFAULT gen_random_uuid() PRIMARY KEY,
+    employer_id UUID REFERENCES public.profiles(id) ON DELETE CASCADE NOT NULL,
+    note_content TEXT NOT NULL,
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT TIMEZONE('utc'::text, NOW()) NOT NULL
+);
+
+CREATE TABLE public.caption_drafts (
+    id UUID DEFAULT gen_random_uuid() PRIMARY KEY,
+    employer_id UUID REFERENCES public.profiles(id) ON DELETE CASCADE NOT NULL,
+    caption_text TEXT NOT NULL,
+    image_url TEXT,
+    status TEXT NOT NULL DEFAULT 'draft' CHECK (status IN ('draft', 'scheduled')),
+    scheduled_at TIMESTAMP WITH TIME ZONE,
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT TIMEZONE('utc'::text, NOW()) NOT NULL
+);
+
+-- 3. Enable Row Level Security (RLS) for Isolation
+ALTER TABLE public.profiles ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.practice_profiles ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.knowledge_bank ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.caption_drafts ENABLE ROW LEVEL SECURITY;
+
+-- 4. Standard RLS Access Control Rules
+CREATE POLICY "Allow matching users to access profiles" ON public.profiles
+    FOR ALL USING (auth.uid() = id OR (SELECT role FROM public.profiles WHERE id = auth.uid()) = 'admin');
+
+CREATE POLICY "Allow employers or admin control over practice data" ON public.practice_profiles
+    FOR ALL USING (auth.uid() = employer_id OR (SELECT role FROM public.profiles WHERE id = auth.uid()) = 'admin');
+
+CREATE POLICY "Allow employer notes isolation" ON public.knowledge_bank
+    FOR ALL USING (auth.uid() = employer_id);
+
+CREATE POLICY "Allow employer captions isolation" ON public.caption_drafts
+    FOR ALL USING (auth.uid() = employer_id);
+
+-- 5. Auto-Profile Hook Function for Supabase Authentication
+CREATE OR REPLACE FUNCTION public.handle_new_user()
+RETURNS TRIGGER AS $$
+BEGIN
+  INSERT INTO public.profiles (id, name, email, role, plan)
+  VALUES (
+    new.id,
+    COALESCE(new.raw_user_meta_data->>'name', 'Practice User'),
+    new.email,
+    COALESCE(new.raw_user_meta_data->>'role', 'employer'),
+    'free'
+  );
+  RETURN NEW;
+END;
+$$ LANGUAGE plpgsql SECURITY DEFINER;
+
+CREATE TRIGGER on_auth_user_created
+  AFTER INSERT ON auth.users
+  FOR EACH ROW EXECUTE FUNCTION public.handle_new_user();
+
+-- 6. Seed Root Admin User Account (Idempotent Configuration Script)
+-- NOTE: In production, Supabase Auth dashboard handles actual secure credential generation
+INSERT INTO auth.users (id, instance_id, email, encrypted_password, email_confirmed_at, raw_app_meta_data, raw_user_meta_data, created_at, updated_at, role, aud)
+VALUES (
+  '00000000-0000-0000-0000-000000000000',
+  '00000000-0000-0000-0000-000000000000',
+  'admin@captionai.com',
+  crypt('MasterAdmin2026!', gen_salt('bf')),
+  NOW(),
+  '{"provider":"email","providers":["email"]}',
+  '{"name":"System Admin","role":"admin"}',
+  NOW(),
+  NOW(),
+  'authenticated',
+  'authenticated'
+) ON CONFLICT (id) DO NOTHING;
+
+-- Force link root admin profile details
+INSERT INTO public.profiles (id, name, email, role, plan)
+VALUES ('00000000-0000-0000-0000-000000000000', 'System Admin', 'admin@captionai.com', 'admin', '4999rs_plan')
+ON CONFLICT (id) DO UPDATE SET role = 'admin';
